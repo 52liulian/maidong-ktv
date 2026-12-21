@@ -11,13 +11,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class OrderedRangePrefetchTest {
-    @Test fun sharesSlotsAndFollowsPlayback() {
-        val ids = listOf("a", "b", "c")
-        fun limits(playing: String?) = ids.map { RangeBudget.limit(it, ids, playing) }
-        assertEquals(listOf(6, 5, 5), limits(null))
-        assertEquals(listOf(4, 8, 4), limits("b"))
-        assertEquals(listOf(4, 4, 8), limits("c"))
-        assertEquals(8, RangeBudget.limit("a", ids.take(2), "b"))
+    @Test fun sharesSlotsAndFallsBackAfterBusy() {
+        val budget = RangeBudget()
+        budget.song("a", { false }) {
+            assertEquals(2, budget.limit())
+            budget.song("b", { false }) { assertEquals(1, budget.limit()) }
+            var attempts = 0
+            val result = budget.request("a", { false }) {
+                if (attempts++ == 0) throw MediaBusy()
+                budget.limit()
+            }
+            assertEquals(1, result)
+            assertEquals(2, attempts)
+        }
+        assertEquals(2, budget.limit())
     }
 
     @Test fun rateDropsOldSamplesAndReturnsToZero() {
@@ -30,11 +37,11 @@ class OrderedRangePrefetchTest {
         assertEquals(0L, rate.bytesPerSecond(5_000_000_000L))
     }
 
-    @Test fun singleSongCanUseEightReadersAndRefillAfterQuotaChange() {
-        val workers = Executors.newFixedThreadPool(12)
-        val ready = CountDownLatch(8)
+    @Test fun singleSongCanUseTwoReadersAndRefillAfterQuotaChange() {
+        val workers = Executors.newFixedThreadPool(2)
+        val ready = CountDownLatch(2)
         val commits = mutableListOf<Long>()
-        var limit = 8
+        var limit = 2
         try {
             OrderedRangePrefetch.transfer(0, 20, 1, workers, { false }, { start, _ ->
                 ready.countDown()
@@ -43,7 +50,7 @@ class OrderedRangePrefetchTest {
             }, { start, _, data ->
                 assertEquals(start, data)
                 commits += start
-                limit = if (start < 10) 4 else 8
+                limit = if (start < 10) 1 else 2
             }, { limit })
             assertEquals((0L until 20L).toList(), commits)
         } finally { workers.shutdownNow() }
@@ -124,5 +131,78 @@ class OrderedRangePrefetchTest {
             }
             assertEquals(1, writes.get())
         } finally { workers.shutdownNow() }
+    }
+    @Test fun twoSongsKeepOneReaderEachAndRetryWithoutMissingBytes() {
+        val gate = RangeBudget()
+        val jobs = Executors.newFixedThreadPool(2)
+        val readers = Executors.newFixedThreadPool(2)
+        val started = CountDownLatch(2)
+        val firstReads = CountDownLatch(2)
+        val busy = AtomicBoolean(true)
+        val active = AtomicInteger()
+        val peak = AtomicInteger()
+        try {
+            val results = listOf(54078585L, 31190178L).map { size ->
+                jobs.submit<Boolean> {
+                    gate.song(size, { false }) {
+                        started.countDown()
+                        check(started.await(5, TimeUnit.SECONDS))
+                        val digest = java.security.MessageDigest.getInstance("SHA-256")
+                        val expected = java.security.MessageDigest.getInstance("SHA-256")
+                        var written = 0L
+                        OrderedRangePrefetch.transfer(0, size, 2097152, readers, { false },
+                            { start, stop ->
+                                gate.request(size, { false }) {
+                                    val count = active.incrementAndGet()
+                                    try {
+                                        peak.updateAndGet { maxOf(it, count) }
+                                        if (start == 0L) {
+                                            firstReads.countDown()
+                                            check(firstReads.await(5, TimeUnit.SECONDS))
+                                            if (busy.compareAndSet(true, false)) throw MediaBusy()
+                                        } else check(count == 1)
+                                        ByteArray((stop - start).toInt()) { ((start / 2097152) + it).toByte() }
+                                    } finally { active.decrementAndGet() }
+                                }
+                            },
+                            { start, stop, data ->
+                                check(start == written)
+                                digest.update(data)
+                                expected.update(ByteArray((stop - start).toInt()) { ((written / 2097152) + it).toByte() })
+                                written = stop
+                            }, gate::limit)
+                        written == size && digest.digest().contentEquals(expected.digest())
+                    }
+                }
+            }
+            results.forEach { assertTrue(it.get(20, TimeUnit.SECONDS)) }
+            assertEquals(2, peak.get())
+            assertFalse(busy.get())
+        } finally {
+            readers.shutdownNow()
+            jobs.shutdownNow()
+        }
+    }
+    @Test fun thirdSongWaitsAndCancelledQueueEntryDoesNotStart() {
+        val gate = RangeBudget()
+        val pool = Executors.newSingleThreadExecutor()
+        val waiting = CountDownLatch(1)
+        try {
+            gate.song("first", { false }) {
+                val third = gate.song("second", { false }) {
+                    val pending = pool.submit<Int> {
+                        gate.song("third", { waiting.countDown(); false }) { gate.limit() }
+                    }
+                    assertTrue(waiting.await(2, TimeUnit.SECONDS))
+                    assertFalse(pending.isDone)
+                    pending
+                }
+                assertEquals(1, third.get(2, TimeUnit.SECONDS))
+                assertThrows(IOException::class.java) {
+                    gate.song("cancelled", { true }) { fail("取消后不应启动") }
+                }
+                assertEquals(2, gate.limit())
+            }
+        } finally { pool.shutdownNow() }
     }
 }

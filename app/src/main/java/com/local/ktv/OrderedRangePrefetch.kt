@@ -34,20 +34,81 @@ internal class TransferRate {
     }
 }
 
-/** 活跃列表只包含正在分片传输的任务，按创建顺序分配余量。 */
-internal object RangeBudget {
-    const val TOTAL = 16
-    const val PER_SONG = 8
+/** 探测和分片共用配额。503 后本批次剩余请求串行执行。 */
+internal class RangeBudget {
+    companion object {
+        const val TOTAL = 2
+        const val PER_SONG = 2
+    }
+    private val monitor = java.lang.Object()
+    private val songs = mutableSetOf<Any>()
+    private val readers = mutableMapOf<Any, Int>()
+    private var serial = false
+    private var resumeAt = System.nanoTime()
+    private val waiting = linkedMapOf<Any, () -> Boolean>()
 
-    fun limit(id: String, active: List<String>, playing: String?): Int {
-        if (active.size <= TOTAL / PER_SONG || id == playing) return PER_SONG
-        val priority = playing != null && playing in active
-        val others = if (priority) active.filterNot { it == playing } else active
-        val available = if (priority) TOTAL - PER_SONG else TOTAL
-        val extra = if (others.indexOf(id) in 0 until (available % others.size)) 1 else 0
-        return (available / others.size + extra).coerceIn(1, PER_SONG)
+    fun limit() = synchronized(monitor) { if (serial || songs.size > 1) 1 else PER_SONG }
+
+    fun <T> song(key: Any, cancelled: () -> Boolean, priority: () -> Boolean = { false }, work: () -> T): T {
+        synchronized(monitor) {
+            waiting[key] = priority
+            try {
+                while (songs.size >= TOTAL || (serial && songs.isNotEmpty()) ||
+                    (waiting.entries.firstOrNull { it.value() }?.key ?: waiting.keys.first()) != key) {
+                    if (cancelled()) throw IOException("下载已暂停")
+                    monitor.wait(150)
+                }
+                if (cancelled()) throw IOException("下载已暂停")
+                songs.add(key)
+            } finally {
+                waiting.remove(key)
+                monitor.notifyAll()
+            }
+        }
+        try { return work() } finally {
+            synchronized(monitor) {
+                songs.remove(key)
+                if (songs.isEmpty()) serial = false
+                monitor.notifyAll()
+            }
+        }
+    }
+
+    fun <T> request(key: Any, cancelled: () -> Boolean, work: () -> T): T {
+        var retries = 0
+        while (true) {
+            synchronized(monitor) {
+                while (true) {
+                    if (cancelled() || key !in songs) throw IOException("下载已暂停")
+                    val count = readers[key] ?: 0
+                    if (count < limit() && readers.values.sum() < (if (serial) 1 else TOTAL)
+                        && System.nanoTime() - resumeAt >= 0) {
+                        readers[key] = count + 1
+                        break
+                    }
+                    monitor.wait(100)
+                }
+            }
+            try {
+                return work()
+            } catch (error: MediaBusy) {
+                synchronized(monitor) {
+                    serial = true
+                    resumeAt = System.nanoTime() + (1_000_000_000L shl retries)
+                }
+                if (++retries > 3) throw error
+            } finally {
+                synchronized(monitor) {
+                    val left = readers.getValue(key) - 1
+                    if (left == 0) readers.remove(key) else readers[key] = left
+                    monitor.notifyAll()
+                }
+            }
+        }
     }
 }
+
+internal class MediaBusy : IOException("媒体服务器 HTTP 503，服务暂时不可用")
 
 /** 并发预取，按偏移顺序提交已校验的分片。 */
 internal object OrderedRangePrefetch {

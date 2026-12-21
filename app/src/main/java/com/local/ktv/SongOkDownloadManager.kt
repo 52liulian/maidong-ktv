@@ -43,7 +43,6 @@ object SongOkDownloadManager {
         @Volatile var connection: HttpURLConnection? = null
         @Volatile var transferred = 0L
         val rate = TransferRate()
-        @Volatile var fetchingRanges = false
         @Volatile var total = 0L
         @Volatile var received = 0L
         @Volatile var progress = 0
@@ -69,11 +68,7 @@ object SongOkDownloadManager {
         playingId = song?.let { key(it) }
     }
 
-    private fun rangeLimit(id: String): Int {
-        val active = jobs.entries.filter { it.value.fetchingRanges && !it.value.cancelled.get() }
-            .sortedBy { it.value.createdAt }.map { it.key }
-        return RangeBudget.limit(id, active, playingId)
-    }
+    private val rangeBudget = RangeBudget()
     @Volatile private var resetting = false
     @Volatile internal var reclaimCache: ((SongStorage.Choice, Long) -> Unit)? = null
     private val orderLock = Any()
@@ -232,7 +227,12 @@ object SongOkDownloadManager {
         }
     }
 
-    private fun block(url: String, start: Long, wireEnd: Long, job: Job, reportRange: Boolean = false, attemptStopped: AtomicBoolean? = null): Block {
+    private fun block(url: String, start: Long, wireEnd: Long, job: Job, reportRange: Boolean = false, attemptStopped: AtomicBoolean? = null): Block =
+        rangeBudget.request(job, { job.cancelled.get() || job.readersStopped.get() || attemptStopped?.get() == true }) {
+            readBlock(url, start, wireEnd, job, reportRange, attemptStopped)
+        }
+
+    private fun readBlock(url: String, start: Long, wireEnd: Long, job: Job, reportRange: Boolean, attemptStopped: AtomicBoolean?): Block {
         if(job.cancelled.get() || job.readersStopped.get() || attemptStopped?.get() == true) throw IOException("下载已暂停")
         val connection=URL(url).openConnection() as HttpURLConnection
         job.connections.add(connection)
@@ -250,6 +250,10 @@ object SongOkDownloadManager {
             connection.setRequestProperty("Accept-Encoding","identity")
             val code=connection.responseCode
             synchronized(job) { job.headerNanos += System.nanoTime() - requestStarted; job.requests++ }
+            if (code == 503) {
+                android.util.Log.w("SongOkDownload", "媒体 HTTP 503，切换为单连接并退避重试")
+                throw MediaBusy()
+            }
             if(code != 206) {
                 val detail = connection.errorStream?.use { input ->
                     val data = ByteArray(512); val count = input.read(data)
@@ -413,6 +417,12 @@ object SongOkDownloadManager {
 
     private class MediaHttpException(val code: Int, val detail: String): IOException("媒体服务器 HTTP $code: $detail")
     private fun fetch(song: Song, job: Job) {
+        rangeBudget.song(job, { job.cancelled.get() }, { playingId == key(song) }) {
+            fetchMedia(song, job)
+        }
+    }
+
+    private fun fetchMedia(song: Song, job: Job) {
         val number=song.sourceSongNumber ?: throw IOException("该条目没有新歌源编号，无法下载")
         val attemptStopped = AtomicBoolean(false)
         synchronized(job) { job.inFlight.clear() }
@@ -546,8 +556,6 @@ object SongOkDownloadManager {
             if(offset==0L) { output.write(initialProbe.bytes); offset=initialProbe.bytes.size.toLong(); checkSpace() }
             output.position(offset)
             synchronized(job) { job.received = offset; job.total = initialProbe.total }
-            val id = key(song)
-            job.fetchingRanges = true
             try {
                 OrderedRangePrefetch.transfer(offset, initialProbe.total, CHUNK, rangeIo,
                     { job.cancelled.get() || attemptStopped.get() },
@@ -563,9 +571,8 @@ object SongOkDownloadManager {
                         synchronized(job) { job.received = offset; job.inFlight.remove(start) }
                         checkSpace()
                         progress(song, job, (offset * 100 / initialProbe.total).toInt())
-                    }, limit = { rangeLimit(id) })
+                    }, limit = rangeBudget::limit)
             } finally {
-                job.fetchingRanges = false
                 attemptStopped.set(true)
                 job.connections.forEach { it.disconnect() }
             }
